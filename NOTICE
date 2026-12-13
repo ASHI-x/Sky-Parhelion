@@ -1,0 +1,32 @@
+NOTICE
+======
+
+本仓库的代码以 GNU AGPL-3.0 授权（见 LICENSE）。
+以下内容不在该授权范围内。
+
+1. 视觉素材
+
+   文件：
+     app/app/src/main/res/mipmap-*/ic_launcher.png
+     app/app/src/main/res/drawable-nodpi/ic_float_mini.png
+     app/app/src/main/res/drawable-xxhdpi/ic_nav_*.png
+     图标/
+
+   权利：保留所有权利（All rights reserved）。
+   这些素材随本仓库和构建产物一同分发，仅为运行与识别本程序所需；
+   未经作者书面许可，不得单独复制、修改、再分发或用于衍生作品。
+
+2. 名称与标识
+
+   “Parhelion” 名称及相关标识不授予任何商标使用权。
+
+3. 第三方组件
+
+   Java-WebSocket            MIT
+   Shizuku API / Provider    Apache-2.0
+   Android SDK / Gradle      各自许可
+
+4. 无关联声明
+
+   本项目与 thatgamecompany、网易及其关联方无任何隶属、赞助或背书关系。
+   “Sky: Children of the Light”“光遇” 为其各自权利人的商标。
