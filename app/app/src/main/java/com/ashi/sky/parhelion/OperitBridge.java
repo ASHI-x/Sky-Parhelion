@@ -9,10 +9,12 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
-import java.net.URLEncoder;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.UUID;
 
 /**
- * 与 Operit 的「外部对话接口」对接（QQ bot 那套）：
+ * 与 Operit 的「外部对话接口」对接 ：
  *   发：广播 com.ai.assistance.operit.EXTERNAL_CHAT
  *   收：广播 com.ai.assistance.operit.EXTERNAL_CHAT_RESULT
  *
@@ -25,12 +27,9 @@ public class OperitBridge extends BroadcastReceiver {
     static final String ACTION_RES = "com.ai.assistance.operit.EXTERNAL_CHAT_RESULT";
     static final String OPERIT_PKG = "com.ai.assistance.operit";
     static final String BASE = "http://127.0.0.1:47100";
-    static String lastRid = null;
-    static long lastRidAt = 0;
-
     /** 把一条游戏消息交给 Operit 的 AI（可绑定固定窗口） */
     public static String ask(final Context ctx, final String text) {
-        final String rid = "ph-" + System.currentTimeMillis();
+        final String rid = "ph-" + UUID.randomUUID();
         new Thread(() -> {
             try {
                 android.content.SharedPreferences sp =
@@ -42,6 +41,8 @@ public class OperitBridge extends BroadcastReceiver {
                 i.setPackage(OPERIT_PKG);
                 i.putExtra("request_id", rid);
                 String prompt = sp.getString("op_prompt", "").trim();
+                String musicPrompt = sp.getBoolean("prompt_music_inject", true)
+                        ? sp.getString("prompt_music", "").trim() : "";
                 String keyTpl = sp.getString("prompt_key", "\uff08\u52a8\u4f5c\u6307\u4ee4\uff1a{name}\uff09");
                 StringBuilder extra = new StringBuilder();
                 java.util.regex.Matcher km = java.util.regex.Pattern
@@ -52,6 +53,7 @@ public class OperitBridge extends BroadcastReceiver {
                 }
                 StringBuilder msg = new StringBuilder();
                 if (!prompt.isEmpty()) msg.append(prompt).append("\n");
+                if (!musicPrompt.isEmpty()) msg.append(musicPrompt).append("\n");
                 msg.append(text).append(extra);
                 i.putExtra("message", msg.toString());
                 i.putExtra("show_floating", false);
@@ -78,6 +80,7 @@ public class OperitBridge extends BroadcastReceiver {
                 Log.i(TAG, "sent EXTERNAL_CHAT rid=" + rid);
             } catch (Throwable t) {
                 Log.e(TAG, "ask failed", t);
+                log(ctx, "ASK_ERROR rid=" + rid + " " + t);
             }
         }).start();
         return rid;
@@ -90,12 +93,37 @@ public class OperitBridge extends BroadcastReceiver {
         return new File(d, "bridge.log");
     }
 
-    static void log(Context ctx, String s) {
+    static void logExtras(Context ctx, Intent intent) {
         try {
-            FileOutputStream fo = new FileOutputStream(logFile(ctx), true);
-            fo.write((System.currentTimeMillis() / 1000 + " " + s + "\n").getBytes("UTF-8"));
-            fo.close();
+            android.os.Bundle b = intent.getExtras();
+            if (b == null) return;
+            for (String k : b.keySet()) {
+                Object v = b.get(k);
+                String s = String.valueOf(v).replace("\r", " ").replace("\n", "\\n");
+                if (s.length() > 300) s = s.substring(0, 300) + "…";
+                log(ctx, "EXTRA " + k + "=" + s);
+            }
         } catch (Throwable ignore) {
+        }
+    }
+
+    static void log(Context ctx, String s) {
+        FileOutputStream fo = null;
+        try {
+            File f = logFile(ctx);
+            if (f.length() > 512 * 1024) {
+                File old = new File(f.getParentFile(), "bridge.log.1");
+                try { old.delete(); } catch (Throwable ignore) { }
+                f.renameTo(old);
+            }
+            fo = new FileOutputStream(f, true);
+            String ts = new SimpleDateFormat("MM-dd HH:mm:ss.SSS").format(new Date());
+            fo.write((ts + " " + s + "\n").getBytes("UTF-8"));
+        } catch (Throwable ignore) {
+        } finally {
+            if (fo != null) {
+                try { fo.close(); } catch (Throwable ignore) { }
+            }
         }
     }
 
@@ -108,64 +136,59 @@ public class OperitBridge extends BroadcastReceiver {
         r = r.replaceAll("(?is)<tool[^>]*>.*?</tool>", " ");
         r = r.replaceAll("(?is)<think[^>]*>.*?</think>", " ");
         r = r.replaceAll("(?is)<thinking[^>]*>.*?</thinking>", " ");
-        // 任何超长无空白串（base64 / 二进制转 base64）直接丢掉
-        r = r.replaceAll("[A-Za-z0-9+/]{60,}={0,2}", " ");
         int m = r.lastIndexOf("</meta>");
         if (m >= 0) r = r.substring(m + 7);
         r = r.replaceAll("[ \\t]{2,}", " ");
         r = r.replaceAll("\\n{3,}", "\n\n").trim();
-        // 硬上限：光遇一条消息几十字，绝不整段灌进去
-        if (r.length() > 400) r = r.substring(0, 400);
         return r;
-    }
-
-    static String dump(Intent i) {
-        StringBuilder sb = new StringBuilder();
-        android.os.Bundle b = i.getExtras();
-        if (b != null) {
-            for (String k : b.keySet()) {
-                Object v = b.get(k);
-                sb.append(k).append("=").append(v).append("; ");
-            }
-        }
-        return sb.toString();
     }
 
     @Override
     public void onReceive(Context ctx, Intent intent) {
         final Context app = ctx.getApplicationContext();
         final Intent it = new Intent(intent);
-        log(app, "RECV action=" + intent.getAction() + " extras=" + dump(intent));
-        new Thread(new Runnable() { public void run() { handle(app, it); } }).start();
+        final PendingResult pending = goAsync();
+        log(app, "RECV action=" + intent.getAction() + " request_id="
+                + intent.getStringExtra("request_id"));
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    handle(app, it);
+                } finally {
+                    pending.finish();
+                }
+            }
+        }).start();
     }
     private void handle(Context ctx, Intent intent) {
         try {
             String act = intent.getAction();
-            log(ctx, "RECV action=" + act + " extras=" + dump(intent));
             if (!ACTION_RES.equals(act)) return;
+            logExtras(ctx, intent);
             String rid = intent.getStringExtra("request_id");
-            if (rid != null && rid.equals(lastRid) && System.currentTimeMillis() - lastRidAt < 10000) {
-                log(ctx, "DUP skip rid=" + rid);
-                return;
-            }
-            lastRid = rid;
-            lastRidAt = System.currentTimeMillis();
 
             String reply = intent.getStringExtra("ai_response");
             if (reply == null) reply = intent.getStringExtra("reply_message");
             if (reply == null) reply = intent.getStringExtra("answer");
             String chatId = intent.getStringExtra("chat_id");
-            if (chatId != null && !chatId.trim().isEmpty()) {
-                // 只另存记录，绝不覆盖用户手填的固定窗口
-                ctx.getSharedPreferences("ph", Context.MODE_PRIVATE).edit()
-                        .putString("op_chat_id_last", chatId.trim()).apply();
-            }
-            Net.onReply(rid);
             boolean ok = intent.getBooleanExtra("success", false);
             String err = intent.getStringExtra("error");
             Log.i(TAG, "result rid=" + rid + " ok=" + ok + " chatId=" + chatId
                     + " reply=" + reply + " err=" + err);
-            if (reply == null || reply.trim().isEmpty()) return;
+            if (intent.hasExtra("success") && !ok) {
+                boolean accepted = Net.finishReply(rid);
+                log(ctx, "RESULT failed rid=" + rid + " accepted=" + accepted
+                        + (accepted ? " action=no_retry" : " action=ignored_stale")
+                        + " err=" + err);
+                return;
+            }
+            if (reply == null || reply.trim().isEmpty()) {
+                boolean accepted = Net.finishReply(rid);
+                log(ctx, "RESULT empty rid=" + rid + " accepted=" + accepted
+                        + (accepted ? " action=no_retry success=" + ok : " action=ignored_stale")
+                        + " err=" + err);
+                return;
+            }
             // strip reasoning blocks that Operit may include
             int a1 = reply.lastIndexOf("</think>");
             if (a1 >= 0) reply = reply.substring(a1 + 8);
@@ -173,7 +196,18 @@ public class OperitBridge extends BroadcastReceiver {
             if (a2 >= 0) reply = reply.substring(a2 + 11);
             reply = sanitize(reply);
             reply = reply.trim();
-            if (reply.isEmpty()) return;
+            if (reply.isEmpty()) {
+                boolean accepted = Net.finishReply(rid);
+                log(ctx, "RESULT empty_after_sanitize rid=" + rid + " accepted=" + accepted
+                        + (accepted ? " action=no_retry" : " action=ignored_stale"));
+                return;
+            }
+            if (!Net.finishReply(rid)) {
+                log(ctx, "RESULT ignored_stale rid=" + rid + " replyLen=" + reply.length());
+                return;
+            }
+            log(ctx, "RESULT ok rid=" + rid + " replyLen=" + reply.length()
+                    + " text=" + (reply.length() > 160 ? reply.substring(0, 160) + "…" : reply).replace("\n", " "));
 
             // 留档，方便排查
             try {
@@ -191,6 +225,7 @@ public class OperitBridge extends BroadcastReceiver {
                     + "&keepq=" + (ctx.getSharedPreferences("ph", Context.MODE_PRIVATE).getBoolean("sp_keepq", true) ? 1 : 0)
                     + "&strip=" + (ctx.getSharedPreferences("ph", Context.MODE_PRIVATE).getBoolean("sp_strip", false) ? 1 : 0);
             java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+            Auth.addAuth(c, ctx);
             c.setConnectTimeout(1000);
             c.setReadTimeout(30000);
             int code = c.getResponseCode();
@@ -207,7 +242,13 @@ public class OperitBridge extends BroadcastReceiver {
             try {
                 File d = new File("/sdcard/Android/data/com.ashi.sky.parhelion/files/chat");
                 d.mkdirs();
-                FileOutputStream fo = new FileOutputStream(new File(d, "operit_say.log"), true);
+                File logf = new File(d, "operit_say.log");
+                if (logf.length() > 256 * 1024) {
+                    File old = new File(d, "operit_say.log.1");
+                    try { old.delete(); } catch (Throwable ignore) { }
+                    logf.renameTo(old);
+                }
+                FileOutputStream fo = new FileOutputStream(logf, true);
                 fo.write((System.currentTimeMillis() / 1000 + " code=" + code + " " + rb + "\n").getBytes("UTF-8"));
                 fo.close();
             } catch (Throwable ignore) {

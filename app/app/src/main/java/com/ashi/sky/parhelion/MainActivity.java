@@ -5,7 +5,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.drawable.GradientDrawable;
@@ -26,6 +25,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.FileOutputStream;
+
 public class MainActivity extends Activity {
 
     // ---------- palette ----------
@@ -37,39 +38,45 @@ public class MainActivity extends Activity {
     static final int BLUE = 0xFF9CC7E8;
     static final int PINK = 0xFFF0A9BC;
 
-    FrameLayout root, contentHolder, stickyWrap, ecgCard;
+    FrameLayout root, contentHolder, ecgCard;
     ScrollView scroll;
     LinearLayout pageWrap, sidebar;
     View mask;
     boolean open = false;
     int wClosed, wOpen;
 
-    Ecg ecgMain, ecgSticky;
+    Ecg ecgMain;
     TextView status, log, stickyState, stickyIp;
     LinearLayout pKeys, pFloat, pKb, pLog, pPrompt, pAbout;
 
-    Button btnHuman, btnAI, btnStart, btnRole;
-    View dragHandle;
-    TextView dhBody;
+    Button btnStart, btnRole;
     final java.util.ArrayList<View> itemRows = new java.util.ArrayList<View>();
     volatile boolean connOk = false;
     String daemonState = "检查中…";
     TextView dhInfo;
-    EditText ipBox, chatIdBox, groupBox, promptBox, spPcBox;
+    TextView devReport;
+    EditText ipBox, chatIdBox, groupBox, authBox, promptBox, spPcBox;
     CheckBox spKeepQChk;
     CheckBox spStripChk;
     StringBuilder history = new StringBuilder();
     TextView promptPreview;
+    int pingSeq = 0;
+    android.os.Handler pollHandler;
+    Runnable pollTask;
+    Net.Listener netListener;
+    DaemonLauncher.Cb daemonCb;
+    rikka.shizuku.Shizuku.OnRequestPermissionResultListener permListener;
 
     int pageIndex = 0;
-    final String[] MENU = {"连接", "悬浮窗", "快捷键", "提示词", "日志", "关于"};
+    final String[] MENU = {"连接", "悬浮窗", "快捷键", "提示词", "日志", "关于", "开发"};
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         buildUI();
+        writeAuthFile(Auth.getKey(this));
         Net.setAppContext(this);
-        Net.setListener(new Net.Listener() {
+        netListener = new Net.Listener() {
             public void onMsg(final String s2) {
                 runOnUiThread(() -> append("\u2190 " + s2));
             }
@@ -84,24 +91,51 @@ public class MainActivity extends Activity {
                     updateStatus();
                 });
             }
-        });
-        DaemonLauncher.setCallback(s -> {
-            append(s);
-        });
+        };
+        Net.setListener(netListener);
+        daemonCb = s -> append(s);
+        DaemonLauncher.setCallback(daemonCb);
         try {
-            rikka.shizuku.Shizuku.addRequestPermissionResultListener((code, grant) -> {
+            permListener = (code, grant) -> {
                 if (grant == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                     DaemonLauncher.start(this);
                 } else if (status != null) {
                     status.setText("Shizuku 权限被拒绝");
                 }
-            });
+            };
+            rikka.shizuku.Shizuku.addRequestPermissionResultListener(permListener);
         } catch (Throwable ignore) {
         }
-        DaemonLauncher.start(this);
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2002);
+        }
+        if (getSharedPreferences("ph", MODE_PRIVATE).getBoolean("net_wanted", false)) {
+            if (!Net.isRunning()) {
+                if ("human".equals(role())) Net.startHuman(ipOrEmpty());
+                else Net.startAI();
+            }
+            try {
+                startForegroundService(new Intent(this, CoreService.class));
+            } catch (Throwable ignore) {
+            }
+        }
+        // 用户明确“关闭 DM”或 /stop 后，重新进入页面也不自动把它拉起来。
+        if (!DaemonLauncher.stopRequested()) {
+            DaemonLauncher.start(this);
+        }
         pushKeep(role());
         showPage(0);
-        tick();
+        pollHandler = new android.os.Handler(getMainLooper());
+        pollTask = new Runnable() {
+            public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                updateStatus();
+                pollHandler.postDelayed(this, 2000);
+            }
+        };
+        pollHandler.postDelayed(pollTask, 2000);
     }
 
     // ================= UI skeleton =================
@@ -121,21 +155,6 @@ public class MainActivity extends Activity {
         scroll.addView(pageWrap, new ViewGroup.LayoutParams(-1, -2));
         scroll.setFillViewport(false);
         contentHolder.addView(scroll, new ViewGroup.LayoutParams(-1, -1));
-
-        // sticky ecg (sits on top of the scroll view, hidden until scrolled)
-        stickyWrap = new FrameLayout(this);
-        GradientDrawable sp = new GradientDrawable();
-        sp.setColor(CARD);
-        sp.setCornerRadii(new float[]{dp(18), dp(18), dp(18), dp(18), dp(18), dp(18), dp(18), dp(18)});
-        stickyWrap.setBackground(sp);
-        stickyWrap.setPadding(dp(14), dp(8), dp(14), dp(8));
-        stickyWrap.setVisibility(View.GONE);
-        ecgSticky = new Ecg(this);
-        stickyWrap.addView(ecgSticky, new FrameLayout.LayoutParams(-1, dp(64)));
-        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(-1, -2);
-        slp.setMargins(dp(14), dp(6), dp(14), 0);
-        slp.gravity = Gravity.TOP;
-        contentHolder.addView(stickyWrap, slp);
 
         root.addView(contentHolder, new FrameLayout.LayoutParams(-1, -1));
 
@@ -220,6 +239,23 @@ public class MainActivity extends Activity {
         });
 
         setContentView(root);
+        applyDevVisibility();
+    }
+
+    boolean devMode() {
+        return getSharedPreferences("ph", MODE_PRIVATE).getBoolean("dev_mode", false);
+    }
+
+    void applyDevVisibility() {
+        if (itemRows.size() > 6) {
+            itemRows.get(6).setVisibility(devMode() ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    void setDevMode(boolean on) {
+        getSharedPreferences("ph", MODE_PRIVATE).edit().putBoolean("dev_mode", on).apply();
+        applyDevVisibility();
+        if (!on && pageIndex == 6) showPage(4);
     }
 
     int navIcon(int i) {
@@ -229,6 +265,8 @@ public class MainActivity extends Activity {
             case 2: return R.drawable.ic_nav_keys;
             case 3: return R.drawable.ic_nav_prompt;
             case 4: return R.drawable.ic_nav_log;
+            case 5: return R.drawable.ic_nav_about;
+            case 6: return R.drawable.ic_nav_kb;
             default: return R.drawable.ic_nav_about;
         }
     }
@@ -331,10 +369,10 @@ public class MainActivity extends Activity {
 
     // ================= pages =================
     void showPage(int index) {
+        if (index == 6 && !devMode()) index = 4;
         pageIndex = index;
         updateSideSelection();
         pageWrap.removeAllViews();
-        stickyWrap.setVisibility(View.GONE);
         scroll.scrollTo(0, 0);
         View v;
         switch (index) {
@@ -343,10 +381,11 @@ public class MainActivity extends Activity {
             case 2: v = buildKeys(); break;
             case 3: v = buildPrompt(); break;
             case 4: v = buildLog(); break;
+            case 5: v = buildAbout(); break;
+            case 6: v = buildDeveloper(); break;
             default: v = buildAbout(); break;
         }
         pageWrap.addView(v);
-        syncSticky();
     }
 
     TextView titleBig(String t) {
@@ -498,7 +537,6 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-1, -2);
         tlp.gravity = Gravity.BOTTOM;
         ecgCard.addView(tip, tlp);
-        ecgCard.setOnTouchListener(new EcgDrag());
         GestureDetector gd = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onDoubleTap(MotionEvent e) {
@@ -565,10 +603,11 @@ public class MainActivity extends Activity {
         }));
         row2.addView(small("修改 IP", v -> {
             if (foldBox != null) {
-                foldBox.setVisibility(View.VISIBLE);
                 if (foldBox.getParent() instanceof LinearLayout) {
                     LinearLayout box = (LinearLayout) foldBox.getParent();
-                    if (box.getChildCount() > 0) box.getChildAt(0).performClick();
+                    if (foldBox.getVisibility() != View.VISIBLE && box.getChildCount() > 0) {
+                        box.getChildAt(0).performClick();
+                    }
                 }
             }
             ipBox.requestFocus();
@@ -602,6 +641,12 @@ public class MainActivity extends Activity {
         groupBox.setTextSize(13);
         groupBox.setText(getSharedPreferences("ph", MODE_PRIVATE).getString("op_group", "sky"));
         setBody.addView(groupBox);
+        authBox = new EditText(this);
+        authBox.setHint("验证密钥（两端需相同；留空不启用；修改后重开通道）");
+        authBox.setTextSize(13);
+        authBox.setText(getSharedPreferences("ph", MODE_PRIVATE).getString("auth_key", ""));
+        setBody.addView(authBox);
+        writeAuthFile(authBox.getText().toString());
         android.text.TextWatcher bind = new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence s2, int a, int b2, int c2) { }
             public void onTextChanged(CharSequence s2, int a, int b2, int c2) { }
@@ -610,6 +655,7 @@ public class MainActivity extends Activity {
         ipBox.addTextChangedListener(bind);
         chatIdBox.addTextChangedListener(bind);
         groupBox.addTextChangedListener(bind);
+        authBox.addTextChangedListener(bind);
         foldBox = setBody;
         col.addView(fold("通道设置", setBody));
 
@@ -669,6 +715,58 @@ public class MainActivity extends Activity {
         note.setTextColor(MUTED);
         note.setPadding(0, 0, 0, dp(8));
         col.addView(note);
+
+        LinearLayout timingCard = (LinearLayout) card();
+        TextView timingTitle = new TextView(this);
+        timingTitle.setText("速度设置（按键 / 文字上框）");
+        timingTitle.setTextSize(14);
+        timingTitle.setTextColor(INK);
+        timingCard.addView(timingTitle);
+        TextView timingNote = new TextView(this);
+        timingNote.setTextSize(11);
+        timingNote.setTextColor(MUTED);
+        timingNote.setText("按键速度只影响动作/互动按键；按住和间隔越大越慢，动作只触发前几键时先把间隔调大。"
+                + "文字上框速度仍按当前句字数 × 每字毫秒等待。");
+        timingCard.addView(timingNote);
+        final EditText keyHold = new EditText(this);
+        keyHold.setTextSize(12);
+        keyHold.setHint("按住 ms");
+        keyHold.setInputType(InputType.TYPE_CLASS_NUMBER);
+        keyHold.setText(String.valueOf(getSharedPreferences("ph", MODE_PRIVATE).getInt("key_hold_ms", 90)));
+        final EditText keyGap = new EditText(this);
+        keyGap.setTextSize(12);
+        keyGap.setHint("按键间隔 ms");
+        keyGap.setInputType(InputType.TYPE_CLASS_NUMBER);
+        keyGap.setText(String.valueOf(getSharedPreferences("ph", MODE_PRIVATE).getInt("key_gap_ms", 300)));
+        final EditText textPc = new EditText(this);
+        textPc.setTextSize(12);
+        textPc.setHint("文字每字 ms");
+        textPc.setInputType(InputType.TYPE_CLASS_NUMBER);
+        textPc.setText(String.valueOf(getSharedPreferences("ph", MODE_PRIVATE).getInt("sp_pc", 250)));
+        LinearLayout timingRow = new LinearLayout(this);
+        timingRow.setOrientation(LinearLayout.HORIZONTAL);
+        timingRow.addView(keyHold, new LinearLayout.LayoutParams(0, -2, 1f));
+        timingRow.addView(keyGap, new LinearLayout.LayoutParams(0, -2, 1f));
+        timingRow.addView(textPc, new LinearLayout.LayoutParams(0, -2, 1f));
+        timingCard.addView(timingRow);
+        timingCard.addView(mk("保存速度设置（按住ms / 按键间隔ms / 每字上框ms）", v -> {
+            int hold = Math.max(20, Math.min(1500, intOf(keyHold.getText().toString(), 90)));
+            int gap = Math.max(0, Math.min(3000, intOf(keyGap.getText().toString(), 300)));
+            int pc = Math.max(30, Math.min(2000, intOf(textPc.getText().toString(), 250)));
+            getSharedPreferences("ph", MODE_PRIVATE).edit()
+                    .putInt("key_hold_ms", hold)
+                    .putInt("key_gap_ms", gap)
+                    .putInt("sp_pc", pc)
+                    .apply();
+            writeKeyTiming(hold, gap);
+            keyHold.setText(String.valueOf(hold));
+            keyGap.setText(String.valueOf(gap));
+            textPc.setText(String.valueOf(pc));
+            append("速度已保存：按住 " + hold + "ms，间隔 " + gap + "ms，上屏 " + pc + "ms/字");
+        }));
+        writeKeyTiming(getSharedPreferences("ph", MODE_PRIVATE).getInt("key_hold_ms", 90),
+                getSharedPreferences("ph", MODE_PRIVATE).getInt("key_gap_ms", 300));
+        col.addView(timingCard);
 
         final LinearLayout numericBox = new LinearLayout(this);
         numericBox.setOrientation(LinearLayout.VERTICAL);
@@ -739,10 +837,11 @@ public class MainActivity extends Activity {
         presetCard.addView(mk("重置全部预设", v -> {
             append("正在重置预设…");
             bg(() -> {
-                for (String[] pr : PRESET) {
-                    http(Net.BASE + "/act/del?name=" + pr[0]);
-                }
-                runOnUiThread(() -> loadActs(presetBox, null));
+                final String restart = http(Net.BASE + "/act/reset");
+                runOnUiThread(() -> {
+                    append("重置预设: " + restart);
+                    loadActs(presetBox, null);
+                });
             });
         }));
         col.addView(presetCard);
@@ -819,6 +918,8 @@ public class MainActivity extends Activity {
         mRest.setHint("rest");
         mRest.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         mRest.setText(String.valueOf(getSharedPreferences("ph", MODE_PRIVATE).getInt("music_rest", 120)));
+        writeMusicDefaults(getSharedPreferences("ph", MODE_PRIVATE).getInt("music_speed", 120),
+                getSharedPreferences("ph", MODE_PRIVATE).getInt("music_rest", 120));
         mRow.addView(mSpeed, new LinearLayout.LayoutParams(0, -2, 1f));
         mRow.addView(mRest, new LinearLayout.LayoutParams(0, -2, 1f));
         musicCard.addView(mRow);
@@ -836,6 +937,7 @@ public class MainActivity extends Activity {
             rs = Math.max(0, Math.min(1500, rs));
             getSharedPreferences("ph", MODE_PRIVATE).edit()
                     .putInt("music_speed", sp).putInt("music_rest", rs).apply();
+            writeMusicDefaults(sp, rs);
             mSpeed.setText(String.valueOf(sp));
             mRest.setText(String.valueOf(rs));
             append("乐器默认 speed=" + sp + " rest=" + rs);
@@ -870,7 +972,6 @@ public class MainActivity extends Activity {
     void genPrompt() {
         java.util.LinkedHashSet<String> vals = new java.util.LinkedHashSet<String>();
         for (String[] pr : PRESET) vals.add(pr[0]);
-        final LinearLayout dummy = new LinearLayout(this);
         bg(() -> {
             final String txt = http(Net.BASE + "/act/list");
             final java.util.LinkedHashSet<String> all = new java.util.LinkedHashSet<String>(vals);
@@ -894,6 +995,11 @@ public class MainActivity extends Activity {
                 sb.append(v);
             }
             sb.append("\n");
+            if (getSharedPreferences("ph", MODE_PRIVATE).getBoolean("prompt_music_inject", true)) {
+                String musicPrompt = getSharedPreferences("ph", MODE_PRIVATE)
+                        .getString("prompt_music", "").trim();
+                if (!musicPrompt.isEmpty()) sb.append(musicPrompt).append("\n");
+            }
             StringBuilder num = new StringBuilder();
             for (int k = 1; k <= 8; k++) {
                 String nm = getSharedPreferences("ph", MODE_PRIVATE).getString("hk" + k, "").trim();
@@ -968,12 +1074,10 @@ public class MainActivity extends Activity {
                         map.put(ln.substring(0, e).trim(), ln.substring(e + 1).trim());
                     }
                 }
-                StringBuilder cache = new StringBuilder();
                 if (presetBox != null) {
                     for (String[] p : PRESET) {
                         String k = map.containsKey(p[0]) ? map.get(p[0]) : presetDefault(p[0]);
                         addPresetRow(presetBox, p[1], p[0], k);
-                        cache.append(p[1]).append('|').append(p[0]).append(';');
                     }
                 }
                 if (customBox != null) {
@@ -982,7 +1086,6 @@ public class MainActivity extends Activity {
                         if (isPreset(e.getKey())) continue;
                         String cn = getSharedPreferences("ph", MODE_PRIVATE).getString("actcn_" + e.getKey(), e.getKey());
                         addActRow(customBox, cn, e.getKey(), e.getValue());
-                        cache.append(cn).append('|').append(e.getKey()).append(';');
                         n++;
                     }
                     if (n == 0) {
@@ -993,8 +1096,6 @@ public class MainActivity extends Activity {
                         customBox.addView(e);
                     }
                 }
-                getSharedPreferences("ph", MODE_PRIVATE).edit()
-                        .putString("act_cache", cache.toString()).apply();
             });
         });
     }
@@ -1083,6 +1184,7 @@ public class MainActivity extends Activity {
         nmB.setSingleLine(true);
         nmB.setText(name);
         r1.addView(nmB, new LinearLayout.LayoutParams(dp(96), -2));
+        final String[] currentName = new String[]{name};
 
         Button sv = new Button(this);
         sv.setText("存");
@@ -1099,12 +1201,28 @@ public class MainActivity extends Activity {
                 append("识别名或按键为空");
                 return;
             }
-            getSharedPreferences("ph", MODE_PRIVATE).edit()
-                    .putString("actcn_" + n2, c2).apply();
+            final String oldName = currentName[0];
             bg(() -> {
-                final String rr = http(Net.BASE + "/act/save?name=" + n2
-                        + "&keys=" + android.net.Uri.encode(k2));
-                runOnUiThread(() -> append(n2 + " 保存: " + rr));
+                String u = Net.BASE + "/act/save?name=" + android.net.Uri.encode(n2)
+                        + "&keys=" + android.net.Uri.encode(k2);
+                if (oldName != null && !oldName.isEmpty() && !oldName.equals(n2)) {
+                    u += "&old=" + android.net.Uri.encode(oldName);
+                }
+                final String rr = http(u);
+                runOnUiThread(() -> {
+                    append(n2 + " 保存: " + rr);
+                    if (rr != null && rr.contains("\"ok\":true")) {
+                        android.content.SharedPreferences.Editor ed =
+                                getSharedPreferences("ph", MODE_PRIVATE).edit();
+                        if (c2.isEmpty()) ed.remove("actcn_" + n2);
+                        else ed.putString("actcn_" + n2, c2);
+                        if (oldName != null && !oldName.isEmpty() && !oldName.equals(n2)) {
+                            ed.remove("actcn_" + oldName);
+                        }
+                        ed.apply();
+                        currentName[0] = n2;
+                    }
+                });
             });
         });
         Button del = new Button(this);
@@ -1121,12 +1239,14 @@ public class MainActivity extends Activity {
                 return;
             }
             bg(() -> {
-                final String rr = http(Net.BASE + "/act/del?name=" + n3);
+                final String rr = http(Net.BASE + "/act/del?name=" + android.net.Uri.encode(n3));
                 runOnUiThread(() -> {
                     append(n3 + " 删除: " + rr);
-                    try {
-                        ((android.view.ViewGroup) wrap.getParent()).removeView(wrap);
-                    } catch (Throwable ignore) {
+                    if (rr != null && rr.contains("\"ok\":true")) {
+                        try {
+                            ((android.view.ViewGroup) wrap.getParent()).removeView(wrap);
+                        } catch (Throwable ignore) {
+                        }
                     }
                 });
             });
@@ -1227,6 +1347,21 @@ public class MainActivity extends Activity {
                 + "\u53d1\u9001\uff1a\u8bfb\u6e38\u620f\u8f93\u5165\u6846\u91cc\u7684\u6587\u5b57 \u2192 \u5207\u56de\u539f\u8f93\u5165\u6cd5 \u2192 \u56de\u8f66\u53d1\u9001 \u2192 \u8f6c\u53d1\u7ed9 AI \u7aef\u3002");
         c2.addView(t2);
         col.addView(c2);
+
+        LinearLayout c3 = (LinearLayout) card();
+        TextView t3 = new TextView(this);
+        t3.setTextSize(12);
+        t3.setTextColor(MUTED);
+        t3.setText("当前输入法状态\nParhelion 输入法本身没有键盘界面，只负责读写游戏输入框。");
+        c3.addView(t3);
+        final TextView imeInfo = new TextView(this);
+        imeInfo.setTextSize(12);
+        imeInfo.setTextColor(INK);
+        imeInfo.setPadding(0, dp(8), 0, dp(4));
+        imeInfo.setText(buildImeInfo());
+        c3.addView(imeInfo);
+        c3.addView(mk("刷新输入法状态", v -> imeInfo.setText(buildImeInfo())));
+        col.addView(c3);
         return col;
     }
 
@@ -1235,6 +1370,12 @@ public class MainActivity extends Activity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.addView(title("日志"));
+        CheckBox devChk = new CheckBox(this);
+        devChk.setText("开发者模式（显示逐环节测试入口）");
+        devChk.setTextSize(12);
+        devChk.setChecked(devMode());
+        devChk.setOnCheckedChangeListener((btn, chk) -> setDevMode(chk));
+        col.addView(devChk);
 
         // ---- 自测：模拟一条 AI 回复，直接走发送管线 ----
         LinearLayout sim = (LinearLayout) card();
@@ -1262,7 +1403,7 @@ public class MainActivity extends Activity {
                 String r = http(Net.BASE + "/speak?strip=0&t=" + android.net.Uri.encode(t));
                 runOnUiThread(() -> {
                     append("/speak → " + r);
-                    append("看游戏里有没有打出来 / 发出去；细节在 /log 的 LINE / IMESEND 行");
+                    append("看游戏里有没有打出来 / 发出去；细节在 daemon.log 的 BLOCK / COMMIT / LINE 行");
                 });
             });
         }));
@@ -1277,7 +1418,7 @@ public class MainActivity extends Activity {
         })));
         col.addView(sim);
 
-        col.addView(mk("查看运行状态（bridge / say / diag）", v -> showDiag()));
+        col.addView(mk("查看运行状态（输入法 / 桥接 / 网络 / daemon）", v -> showDiag()));
         log = new TextView(this);
         log.setTextSize(10);
         log.setTextColor(INK);
@@ -1313,6 +1454,15 @@ public class MainActivity extends Activity {
         mpt.setTextColor(MUTED);
         mpt.setPadding(0, dp(10), 0, dp(4));
         c.addView(mpt);
+        final CheckBox musicInjectChk = new CheckBox(this);
+        musicInjectChk.setText("将以上音乐提示词注入每条发给 AI 的消息");
+        musicInjectChk.setTextSize(12);
+        musicInjectChk.setChecked(getSharedPreferences("ph", MODE_PRIVATE)
+                .getBoolean("prompt_music_inject", true));
+        musicInjectChk.setOnCheckedChangeListener((btn, chk) ->
+                getSharedPreferences("ph", MODE_PRIVATE).edit()
+                        .putBoolean("prompt_music_inject", chk).apply());
+        c.addView(musicInjectChk);
         final EditText musicBox = new EditText(this);
         musicBox.setTextSize(12);
         musicBox.setMinLines(6);
@@ -1368,37 +1518,20 @@ public class MainActivity extends Activity {
         cKey.addView(promptKeyBox);
         col.addView(cKey);
 
-        LinearLayout cAct = (LinearLayout) card();
-        TextView at2 = new TextView(this);
-        at2.setText("\u6211\u65b9\u53d1\u8d77\u4e92\u52a8\u63d0\u793a\u8bcd\uff08{name} \u6362\u6210\u52a8\u4f5c\u540d\uff09");
-        at2.setTextSize(12);
-        at2.setTextColor(MUTED);
-        cAct.addView(at2);
-        final EditText promptActBox = new EditText(this);
-        promptActBox.setTextSize(12);
-        promptActBox.setMinLines(2);
-        promptActBox.setGravity(Gravity.TOP);
-        promptActBox.setText(getSharedPreferences("ph", MODE_PRIVATE)
-                .getString("prompt_act", "\uff08\u6211\u65b9\u53d1\u8d77\u4e86\u4e92\u52a8\uff1a{name}\uff09"));
-        cAct.addView(promptActBox);
-        col.addView(cAct);
-
         android.text.TextWatcher pw = new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b2, int c2) { }
             public void onTextChanged(CharSequence s, int a, int b2, int c2) { }
             public void afterTextChanged(android.text.Editable e) {
                 getSharedPreferences("ph", MODE_PRIVATE).edit()
                         .putString("prompt_key", promptKeyBox.getText().toString())
-                        .putString("prompt_act", promptActBox.getText().toString())
                         .apply();
             }
         };
         promptKeyBox.addTextChangedListener(pw);
-        promptActBox.addTextChangedListener(pw);
 
         LinearLayout c2 = (LinearLayout) card();
         TextView t1 = new TextView(this);
-        t1.setText("拟人延迟：每字毫秒（默认 250 = 0.25s，按下一句字数算等待）");
+        t1.setText("文字上框速度：每字毫秒（默认 250 = 0.25s；按当前句字数 × 每字毫秒等待，200ms–8s）");
         t1.setTextSize(12);
         t1.setTextColor(MUTED);
         c2.addView(t1);
@@ -1429,6 +1562,246 @@ public class MainActivity extends Activity {
         return col;
     }
 
+    // ---------- developer ----------
+    EditText devBox(final String prefKey, final String def) {
+        EditText e = new EditText(this);
+        e.setTextSize(12);
+        e.setSingleLine(true);
+        e.setText(getSharedPreferences("ph", MODE_PRIVATE).getString(prefKey, def));
+        return e;
+    }
+
+    void devPrint(String s) {
+        if (devReport == null) return;
+        devReport.append(nowTime() + " " + s + "\n");
+        if (devReport.length() > 36000) {
+            devReport.setText(devReport.getText().subSequence(devReport.length() - 28000,
+                    devReport.length()));
+        }
+    }
+
+    void devHttp(final String label, final String path) {
+        devPrint("→ " + label);
+        bg(() -> {
+            final String r = http(Net.BASE + path);
+            runOnUiThread(() -> devPrint("← " + label + "\n" + prettyJson(r)));
+        });
+    }
+
+    void devSpeak(final String text) {
+        devPrint("→ /speak 长度=" + text.length());
+        bg(() -> {
+            final String r = http(Net.BASE + "/speak?strip=0&t=" + android.net.Uri.encode(text));
+            runOnUiThread(() -> devPrint("← /speak\n" + prettyJson(r)
+                    + "\n查看 daemon 日志里的 SCRIPT / BLOCK / COMMIT / LINE。"));
+        });
+    }
+
+    void devSendHuman() {
+        devPrint("→ /send 人类端读框并发送");
+        bg(() -> {
+            final String r = http(Net.BASE + "/send");
+            final String t = jsonStr(r, "t");
+            final boolean ok = r != null && r.contains("\"ok\":true");
+            runOnUiThread(() -> {
+                devPrint("← /send\n" + prettyJson(r));
+                if (ok && t != null && !t.isEmpty()) {
+                    boolean ws = Net.send(t);
+                    devPrint("Net.send -> " + ws + (ws ? "（已进入 WS）" : "（通道未连接/当前不是人类端）"));
+                }
+            });
+        });
+    }
+
+    void copyDevReport() {
+        if (devReport == null) return;
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("parhelion-dev-report",
+                    devReport.getText().toString()));
+            android.widget.Toast.makeText(this, "诊断结果已复制", android.widget.Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignore) {
+        }
+    }
+
+    View buildDeveloper() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.addView(title("开发者测试"));
+        TextView intro = new TextView(this);
+        intro.setTextSize(11);
+        intro.setTextColor(MUTED);
+        intro.setText("每个按钮只测一个环节，结果写到本页底部；再用诊断按钮收集 daemon、输入法、桥接和网络日志。"
+                + "按键/动作/音乐必须在 AI 端这个页面测试；普通日志页勾选“开发者模式”可显示/隐藏本页。");
+        col.addView(intro);
+
+        LinearLayout diagCard = (LinearLayout) card();
+        diagCard.addView(mk("全链路诊断（daemon + 各层日志）", v -> {
+            if (devReport != null) devReport.setText("正在收集诊断…\n");
+            collectDiagnostics(s -> {
+                if (devReport != null) {
+                    devReport.setText(s);
+                    append("开发者诊断已生成");
+                }
+            });
+        }));
+        diagCard.addView(mk("复制诊断结果", v -> copyDevReport()));
+        col.addView(diagCard);
+
+        LinearLayout imeCard = (LinearLayout) card();
+        TextView imeTitle = new TextView(this);
+        imeTitle.setText("① 输入法 / 人类端读框与发送");
+        imeTitle.setTextSize(13);
+        imeTitle.setTextColor(INK);
+        imeCard.addView(imeTitle);
+        imeCard.addView(mk("切到 Parhelion 输入法（/ime/ours）", v -> devHttp("切到 Parhelion", "/ime/ours")));
+        imeCard.addView(mk("恢复原输入法（/ime/restore）", v -> devHttp("恢复原输入法", "/ime/restore")));
+        imeCard.addView(mk("查询当前输入法（/ime/current）", v -> devHttp("当前输入法", "/ime/current")));
+        imeCard.addView(mk("只读抓输入框（/grab，不发送）", v -> devHttp("抓取输入框", "/grab")));
+        imeCard.addView(mk("人类端发送（/send 读框→硬件回车→转发 WS）", v -> devSendHuman()));
+        imeCard.addView(mk("挂载键盘（/kb/on）", v -> devHttp("挂载键盘", "/kb/on")));
+        imeCard.addView(mk("卸载键盘（/kb/off）", v -> devHttp("卸载键盘", "/kb/off")));
+        col.addView(imeCard);
+
+        LinearLayout speakCard = (LinearLayout) card();
+        TextView speakTitle = new TextView(this);
+        speakTitle.setText("② 回复上屏 / 硬件回车发送（跳过 Operit）");
+        speakTitle.setTextSize(13);
+        speakTitle.setTextColor(INK);
+        speakCard.addView(speakTitle);
+        final EditText speakBox = devBox("dev_speak_text", "开发者测试：这是一条模拟回复。");
+        speakBox.setSingleLine(false);
+        speakBox.setMinLines(2);
+        speakBox.setGravity(Gravity.TOP);
+        speakCard.addView(speakBox);
+        speakCard.addView(mk("模拟回复 → /speak 队列", v -> {
+            String t = speakBox.getText().toString().trim();
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putString("dev_speak_text", t).apply();
+            devSpeak(t);
+        }));
+        final EditText tagBox = devBox("dev_tag_name", "hug");
+        tagBox.setHint("动作名，例如 hug / high-five");
+        speakCard.addView(tagBox);
+        speakCard.addView(mk("AI 端按键测试：模拟对话标签 [key:…] → 展开动作库 → 按真实按键",
+                v -> {
+                    String name = tagBox.getText().toString().trim();
+                    getSharedPreferences("ph", MODE_PRIVATE).edit()
+                            .putString("dev_tag_name", name).apply();
+                    devSpeak("[key:" + name + "]");
+                }));
+        col.addView(speakCard);
+
+        LinearLayout hardwareCard = (LinearLayout) card();
+        TextView hardwareTitle = new TextView(this);
+        hardwareTitle.setText("③ UHID 硬件按键 / 动作 / 音乐");
+        hardwareTitle.setTextSize(13);
+        hardwareTitle.setTextColor(INK);
+        hardwareCard.addView(hardwareTitle);
+        final EditText keyBox = devBox("dev_key_spec", "space");
+        hardwareCard.addView(keyBox);
+        hardwareCard.addView(mk("发送按键序列（/key）", v -> {
+            String t = keyBox.getText().toString().trim();
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putString("dev_key_spec", t).apply();
+            devHttp("按键 " + t, "/key?k=" + android.net.Uri.encode(t));
+        }));
+        final EditText actBox = devBox("dev_act_name", "hug");
+        hardwareCard.addView(actBox);
+        hardwareCard.addView(mk("执行动作（/act，按动作库）", v -> {
+            String t = actBox.getText().toString().trim();
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putString("dev_act_name", t).apply();
+            devHttp("动作 " + t, "/act?name=" + android.net.Uri.encode(t));
+        }));
+        final EditText musicBox = devBox("dev_music_spec", "spee=120,rest=120|A1/B1/C1");
+        hardwareCard.addView(musicBox);
+        hardwareCard.addView(mk("播放测试乐谱（/music）", v -> {
+            String t = musicBox.getText().toString().trim();
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putString("dev_music_spec", t).apply();
+            devHttp("播放乐谱", "/music?spec=" + android.net.Uri.encode(t));
+        }));
+        col.addView(hardwareCard);
+
+        LinearLayout wsCard = (LinearLayout) card();
+        TextView wsTitle = new TextView(this);
+        wsTitle.setText("④ 双机通道（人类端→AI 端）");
+        wsTitle.setTextSize(13);
+        wsTitle.setTextColor(INK);
+        wsCard.addView(wsTitle);
+        TextView wsHint = new TextView(this);
+        wsHint.setTextSize(11);
+        wsHint.setTextColor(MUTED);
+        wsHint.setText("Net.send 只在人类端已经连上 AI 端时成功。对端 net.log 应出现 WS_RECV_HUMAN。");
+        wsCard.addView(wsHint);
+        final EditText wsBox = devBox("dev_ws_text", "开发者测试：WS 通道消息");
+        wsCard.addView(wsBox);
+        wsCard.addView(mk("通过 WebSocket 发送测试文本", v -> {
+            String t = wsBox.getText().toString().trim();
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putString("dev_ws_text", t).apply();
+            boolean ok = Net.send(t);
+            devPrint("Net.send -> " + ok + (ok ? "（已进入 WS，等对端回包日志）"
+                    : "（失败：需人类端且已连接，或先查看连接状态）"));
+        }));
+        col.addView(wsCard);
+
+        LinearLayout operitCard = (LinearLayout) card();
+        TextView opTitle = new TextView(this);
+        opTitle.setText("⑤ Operit 外部对话");
+        opTitle.setTextSize(13);
+        opTitle.setTextColor(INK);
+        operitCard.addView(opTitle);
+        TextView opHint = new TextView(this);
+        opHint.setTextSize(11);
+        opHint.setTextColor(MUTED);
+        opHint.setText("直接调用 Operit 入队并等待回包，绕过 WebSocket 和角色检查；用来隔离通道与 Operit 两段。"
+                + "看 bridge.log 的 SEND、RECV、RESULT ok；看 net.log 的 OPERIT_DISPATCH、OPERIT_REPLY_MATCHED。");
+        operitCard.addView(opHint);
+        final EditText opBox = devBox("dev_operit_text", "开发者测试：请回复“收到”。");
+        opBox.setSingleLine(false);
+        opBox.setMinLines(2);
+        opBox.setGravity(Gravity.TOP);
+        operitCard.addView(opBox);
+        operitCard.addView(mk("直接送给 Operit（跳过 WS）", v -> {
+            String t = opBox.getText().toString().trim();
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putString("dev_operit_text", t).apply();
+            Net.debugForwardToOperit(t);
+            devPrint("→ 已送入 Operit 队列（若前面有 pending，会排在后面）");
+        }));
+        final EditText timeoutBox = new EditText(this);
+        timeoutBox.setTextSize(12);
+        timeoutBox.setInputType(InputType.TYPE_CLASS_NUMBER);
+        timeoutBox.setHint("本地 Operit 等待超时毫秒，0=一直等");
+        timeoutBox.setText(String.valueOf(getSharedPreferences("ph", MODE_PRIVATE)
+                .getInt("operit_timeout_ms", 0)));
+        operitCard.addView(timeoutBox);
+        operitCard.addView(mk("保存 Operit 本地等待超时（0=不限）", v -> {
+            int ms = 0;
+            try { ms = Math.max(0, Integer.parseInt(timeoutBox.getText().toString().trim())); }
+            catch (Throwable ignore) { }
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putInt("operit_timeout_ms", ms).apply();
+            timeoutBox.setText(String.valueOf(ms));
+            devPrint("Operit 本地等待超时 = " + (ms == 0 ? "不限（等 Operit 自己回包）" : ms + " ms"));
+        }));
+        col.addView(operitCard);
+
+        LinearLayout reportCard = (LinearLayout) card();
+        TextView reportTitle = new TextView(this);
+        reportTitle.setText("开发日志输出（不会随普通 history 丢失）");
+        reportTitle.setTextSize(13);
+        reportTitle.setTextColor(INK);
+        reportCard.addView(reportTitle);
+        devReport = new TextView(this);
+        devReport.setTextSize(10);
+        devReport.setTextColor(INK);
+        devReport.setTypeface(android.graphics.Typeface.MONOSPACE);
+        devReport.setTextIsSelectable(true);
+        devReport.setPadding(dp(4), dp(4), dp(4), dp(4));
+        devReport.setText("（尚未运行测试）\n");
+        reportCard.addView(devReport);
+        col.addView(reportCard);
+        // 页面重建后 devReport 指向新控件；首次进入时也可直接从日志页的开发者模式入口使用。
+        return col;
+    }
+
     // ---------- about ----------
     View buildAbout() {
         LinearLayout col = new LinearLayout(this);
@@ -1444,22 +1817,10 @@ public class MainActivity extends Activity {
                 + "AI \u7aef\uff1aOperit \u7684\u56de\u590d\u81ea\u52a8\u5206\u53e5\u3001\u5207\u8f93\u5165\u6cd5\u4e0a\u5c4f\u3001\u56de\u8f66\u53d1\u9001\uff0c"
                 + "[key:..] \u4e0e [music:..] \u6807\u7b7e\u6309\u539f\u6587\u987a\u5e8f\u6267\u884c\u3002\n\n"
                 + "\u6ca1\u6709\u4e91\u7aef\uff0c\u6ca1\u6709\u8d26\u53f7\uff0c\u6240\u6709\u6570\u636e\u53ea\u5728\u672c\u673a\u4e0e\u5c40\u57df\u7f51\u3002\n\n"
-                + "\u7248\u672c 2.0\uff08\u91cd\u5199\uff09");
+                + "\u7248\u672c 2.0.13");
         c.addView(t);
         col.addView(c);
         return col;
-    }
-
-    // ================= sticky ecg（已按需求去掉吸顶） =================
-    void syncSticky() {
-        if (stickyWrap != null) stickyWrap.setVisibility(View.GONE);
-    }
-    // ================= status tick =================
-    void tick() {
-        new android.os.Handler(getMainLooper()).postDelayed(() -> {
-            updateStatus();
-            tick();
-        }, 2000);
     }
 
     void grabClipSend() {
@@ -1468,9 +1829,14 @@ public class MainActivity extends Activity {
             final String r = http(Net.BASE + "/send");
             String t = jsonStr(r, "t");
             final String txt = t == null ? "" : t;
+            final boolean sentOk = r != null && r.contains("\"ok\":true");
             runOnUiThread(() -> {
+                if (!sentOk) {
+                    append("发送失败或未抓到文字（输入框为空 / daemon 没跑 / 输入法未切）");
+                    return;
+                }
                 if (txt.isEmpty()) {
-                    append("\u6ca1\u6293\u5230\u6587\u5b57\uff08\u8f93\u5165\u6846\u4e3a\u7a7a / daemon \u6ca1\u8dd1 / \u8f93\u5165\u6cd5\u672a\u5207\uff09");
+                    append("发送失败：返回成功但没有文本");
                     return;
                 }
                 append("\u6293\u5230 " + txt.length() + " \u5b57\uff1a" + txt);
@@ -1510,6 +1876,7 @@ public class MainActivity extends Activity {
         boolean human = "human".equals(role());
         boolean run = Net.isRunning();
         connOk = Net.isConnected();
+        if (btnStart != null) btnStart.setText(run ? "停止通道" : "启动通道");
         int st = connOk ? 2 : (run ? 1 : 0);
         setEcg(st, human);
         if (status != null) {
@@ -1527,14 +1894,12 @@ public class MainActivity extends Activity {
         }
         if (log != null && history.length() > 0) log.setText(history.toString());
         if (dhInfo != null && dhInfo.getVisibility() == View.VISIBLE) dhInfo.setText(buildInfo());
-        if (dhBody != null) {
-            dhBody.setText(buildInfo());
-        }
-        final boolean[] asked = new boolean[]{false};
+        final int seq = ++pingSeq;
         bg(() -> {
             final String ps = http(Net.BASE + "/ping");
             final boolean ok = ps != null && ps.contains("\"ok\":true");
             runOnUiThread(() -> {
+                if (seq != pingSeq || isFinishing() || isDestroyed()) return;
                 daemonState = ok ? "运行中" : "未运行";
                 if (dhInfo != null && dhInfo.getVisibility() == View.VISIBLE) dhInfo.setText(buildInfo());
             });
@@ -1543,7 +1908,6 @@ public class MainActivity extends Activity {
 
     void setEcg(int st, boolean human) {
         if (ecgMain != null) ecgMain.setStatus(st, human);
-        if (ecgSticky != null) ecgSticky.setStatus(st, human);
     }
 
     // ================= helpers =================
@@ -1571,7 +1935,7 @@ public class MainActivity extends Activity {
 
     void append(String s) {
         history.append(s).append('\n');
-        if (history.length() > 4000) history.delete(0, history.length() - 3000);
+        if (history.length() > 30000) history.delete(0, history.length() - 24000);
         if (log != null) log.setText(history.toString());
     }
 
@@ -1582,7 +1946,10 @@ public class MainActivity extends Activity {
     void setRole(String r) {
         getSharedPreferences("ph", Context.MODE_PRIVATE).edit().putString("role", r).apply();
         pushKeep(r);
+        getSharedPreferences("ph", MODE_PRIVATE).edit().putBoolean("net_wanted", false).apply();
         Net.stop();
+        stopService(new Intent(this, CoreService.class));
+        if (btnStart != null) btnStart.setText("启动通道");
         append("角色切换为: " + ("human".equals(r) ? "人类端" : "AI 端"));
         refreshRole();
         updateStatus();
@@ -1615,165 +1982,71 @@ public class MainActivity extends Activity {
         if (status != null) status.setText((human ? "人类端" : "AI 端") + " · 未连接");
     }
 
-    int hexLocal(String s, int def) {
+    String buildImeInfo() {
         try {
-            if (s == null) return def;
-            String t = s.replace("#", "").trim();
-            if (t.length() > 6) t = t.substring(t.length() - 6);
-            return (int) Long.parseLong(t, 16);
-        } catch (Throwable e) {
-            return def;
-        }
-    }
-
-    Button colBtn(final String key, final String def, final String hexShown, String title) {
-        final String cur = getSharedPreferences("ph", MODE_PRIVATE).getString(key, def);
-        Button b = new Button(this);
-        b.setText("\u25a0  " + title + "  #" + cur);
-        b.setTextSize(12);
-        b.setAllCaps(false);
-        b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-        b.setTextColor(0xFF000000 | hexLocal(cur, hexLocal(def, 0x272E36)));
-        b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
-        b.setOnClickListener(v -> colorPicker(key, def, title));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(4), 0, dp(4));
-        b.setLayoutParams(lp);
-        return b;
-    }
-
-    void addKbPreview(LinearLayout parent) {
-        TextView t = new TextView(this);
-        t.setText("预览");
-        t.setTextSize(12);
-        t.setTextColor(MUTED);
-        t.setPadding(0, dp(8), 0, dp(4));
-        parent.addView(t);
-        int kbg = 0xFF000000 | hexLocal(getSharedPreferences("ph", MODE_PRIVATE).getString("ime_key_bg", "272E36"), 0x272E36);
-        int fg = 0xFF000000 | hexLocal(getSharedPreferences("ph", MODE_PRIVATE).getString("ime_key_fg", "E8EFF6"), 0xE8EFF6);
-        int bg = 0xFF000000 | hexLocal(getSharedPreferences("ph", MODE_PRIVATE).getString("ime_bg", "121620"), 0x121620);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(bg);
-        g.setCornerRadius(dp(12));
-        box.setBackground(g);
-        box.setPadding(dp(6), dp(6), dp(6), dp(6));
-        String[] rows = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
-        for (String r : rows) {
-            LinearLayout rw = new LinearLayout(this);
-            rw.setOrientation(LinearLayout.HORIZONTAL);
-            for (int i = 0; i < r.length(); i++) {
-                TextView k = new TextView(this);
-                k.setText(String.valueOf(r.charAt(i)));
-                k.setTextSize(10);
-                k.setTextColor(fg);
-                k.setGravity(Gravity.CENTER);
-                GradientDrawable kg = new GradientDrawable();
-                kg.setColor(kbg);
-                kg.setCornerRadius(dp(5));
-                k.setBackground(kg);
-                LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(0, dp(24), 1f);
-                klp.setMargins(dp(1), dp(1), dp(1), dp(1));
-                rw.addView(k, klp);
+            String cur = android.provider.Settings.Secure.getString(
+                    getContentResolver(), android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            boolean oursAvailable = false;
+            for (android.view.inputmethod.InputMethodInfo mi : imm.getEnabledInputMethodList()) {
+                if (mi.getId() != null && mi.getId().contains("parhelion")) oursAvailable = true;
             }
-            box.addView(rw);
+            boolean oursCurrent = cur != null && cur.contains("parhelion");
+            return "当前默认输入法：" + (cur == null ? "未知" : cur)
+                    + "\nParhelion 输入法：" + (oursAvailable ? "已启用" : "未启用")
+                    + (oursCurrent ? "（当前正在使用）" : "（当前未使用）");
+        } catch (Throwable t) {
+            return "读取输入法状态失败: " + t;
         }
-        parent.addView(box);
     }
 
-    void colorPicker(final String prefKey, final String defHex, final String title) {
-        final int cur = 0xFF000000 | hexLocal(
-                getSharedPreferences("ph", MODE_PRIVATE).getString(prefKey, defHex),
-                hexLocal(defHex, 0x272E36));
-        float[] hsv = new float[3];
-        Color.colorToHSV(cur, hsv);
+    void writeAuthFile(String key) {
+        FileOutputStream fo = null;
+        try {
+            java.io.File d = getExternalFilesDir(null);
+            if (d == null) return;
+            if (!d.exists()) d.mkdirs();
+            fo = new FileOutputStream(new java.io.File(d, "auth.txt"));
+            fo.write((key == null ? "" : key.trim()).getBytes("UTF-8"));
+        } catch (Throwable ignore) {
+        } finally {
+            if (fo != null) {
+                try { fo.close(); } catch (Throwable ignore) { }
+            }
+        }
+    }
 
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(10), dp(18), dp(6));
+    void writeMusicDefaults(int speed, int rest) {
+        FileOutputStream fo = null;
+        try {
+            java.io.File d = getExternalFilesDir(null);
+            if (d == null) return;
+            if (!d.exists()) d.mkdirs();
+            fo = new FileOutputStream(new java.io.File(d, "music_defaults.txt"));
+            fo.write(("speed=" + speed + "\nrest=" + rest + "\n").getBytes("UTF-8"));
+        } catch (Throwable ignore) {
+        } finally {
+            if (fo != null) {
+                try { fo.close(); } catch (Throwable ignore) { }
+            }
+        }
+    }
 
-        final View prev = new View(this);
-        GradientDrawable pg = new GradientDrawable();
-        pg.setColor(cur);
-        pg.setCornerRadius(dp(12));
-        prev.setBackground(pg);
-        box.addView(prev, new LinearLayout.LayoutParams(-1, dp(62)));
-
-        TextView info = new TextView(this);
-        info.setTextSize(11);
-        info.setTextColor(MUTED);
-        info.setText("色相 / 饱和度 / 亮度 / 透明度");
-        info.setPadding(0, dp(6), 0, 0);
-        box.addView(info);
-
-        final android.widget.SeekBar hb = new android.widget.SeekBar(this);
-        hb.setMax(360);
-        hb.setProgress((int) hsv[0]);
-        box.addView(hb);
-
-        final android.widget.SeekBar sb = new android.widget.SeekBar(this);
-        sb.setMax(100);
-        sb.setProgress((int) (hsv[1] * 100));
-        box.addView(sb);
-
-        final android.widget.SeekBar vb = new android.widget.SeekBar(this);
-        vb.setMax(100);
-        vb.setProgress((int) (hsv[2] * 100));
-        box.addView(vb);
-
-        final android.widget.SeekBar ab = new android.widget.SeekBar(this);
-        ab.setMax(255);
-        ab.setProgress(getSharedPreferences("ph", MODE_PRIVATE).getInt("ime_alpha", 240));
-        box.addView(ab);
-
-        final android.widget.SeekBar kb = new android.widget.SeekBar(this);
-        kb.setMax(255);
-        kb.setProgress(getSharedPreferences("ph", MODE_PRIVATE).getInt("ime_key_alpha", 255));
-        box.addView(kb);
-
-        final android.widget.SeekBar.OnSeekBarChangeListener lis =
-                new android.widget.SeekBar.OnSeekBarChangeListener() {
-                    public void onProgressChanged(android.widget.SeekBar s, int p, boolean fromUser) {
-                        int col = Color.HSVToColor(255,
-                                new float[]{hb.getProgress(), sb.getProgress() / 100f, vb.getProgress() / 100f});
-                        GradientDrawable g = new GradientDrawable();
-                        g.setColor(col);
-                        g.setCornerRadius(dp(12));
-                        int a = ab.getProgress();
-                        g.setAlpha(a);
-                        prev.setBackground(g);
-                    }
-
-                    public void onStartTrackingTouch(android.widget.SeekBar s) { }
-
-                    public void onStopTrackingTouch(android.widget.SeekBar s) { }
-                };
-        hb.setOnSeekBarChangeListener(lis);
-        sb.setOnSeekBarChangeListener(lis);
-        vb.setOnSeekBarChangeListener(lis);
-        ab.setOnSeekBarChangeListener(lis);
-        kb.setOnSeekBarChangeListener(lis);
-        lis.onProgressChanged(hb, 0, false);
-
-        new android.app.AlertDialog.Builder(this)
-                .setTitle(title)
-                .setView(box)
-                .setPositiveButton("确定", (d, w) -> {
-                    int col = Color.HSVToColor(255, new float[]{
-                            hb.getProgress(), sb.getProgress() / 100f, vb.getProgress() / 100f});
-                    String hex = String.format("%06X", 0xFFFFFF & col);
-                    getSharedPreferences("ph", MODE_PRIVATE).edit()
-                            .putString(prefKey, hex)
-                            .putInt("ime_alpha", ab.getProgress())
-                            .putInt("ime_key_alpha", kb.getProgress())
-                            .apply();
-                    append(title + " → #" + hex + " / alpha " + ab.getProgress()
-                            + " / key " + kb.getProgress());
-                    showPage(3);
-                })
-                .setNegativeButton("取消", null)
-                .show();
+    void writeKeyTiming(int hold, int gap) {
+        FileOutputStream fo = null;
+        try {
+            java.io.File d = getExternalFilesDir(null);
+            if (d == null) return;
+            if (!d.exists()) d.mkdirs();
+            fo = new FileOutputStream(new java.io.File(d, "key_timing.txt"));
+            fo.write(("hold=" + hold + "\ngap=" + gap + "\n").getBytes("UTF-8"));
+        } catch (Throwable ignore) {
+        } finally {
+            if (fo != null) {
+                try { fo.close(); } catch (Throwable ignore) { }
+            }
+        }
     }
 
     void saveOperitBind() {
@@ -1782,13 +2055,15 @@ public class MainActivity extends Activity {
         if (groupBox != null) e.putString("op_group", groupBox.getText().toString().trim());
         if (promptBox != null) e.putString("op_prompt", promptBox.getText().toString());
         if (ipBox != null) e.putString("ip", ipBox.getText().toString().trim());
+        if (authBox != null) e.putString("auth_key", authBox.getText().toString().trim());
         e.apply();
+        if (authBox != null) writeAuthFile(authBox.getText().toString());
     }
 
     void saveSpeak() {
         if (spPcBox == null) return;
         getSharedPreferences("ph", MODE_PRIVATE).edit()
-                .putInt("sp_pc", intOf(spPcBox.getText().toString(), 250))
+                .putInt("sp_pc", Math.max(30, Math.min(2000, intOf(spPcBox.getText().toString(), 250))))
                 .putBoolean("sp_strip", spStripChk.isChecked())
                 .putBoolean("sp_keepq", spKeepQChk.isChecked())
                 .apply();
@@ -1806,20 +2081,37 @@ public class MainActivity extends Activity {
     void toggleNet() {
         saveOperitBind();
         if (Net.isRunning()) {
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putBoolean("net_wanted", false).apply();
             Net.stop();
+            stopService(new Intent(this, CoreService.class));
             if (btnStart != null) btnStart.setText("启动通道");
             updateStatus();
             return;
         }
-        if ("human".equals(role())) Net.startHuman(ipBox.getText().toString());
+        getSharedPreferences("ph", MODE_PRIVATE).edit().putBoolean("net_wanted", true).apply();
+        try {
+            startForegroundService(new Intent(this, CoreService.class));
+        } catch (Throwable ignore) {
+        }
+        if ("human".equals(role())) Net.startHuman(ipOrEmpty());
         else Net.startAI();
-        if (btnStart != null) btnStart.setText("停止通道");
+        if (!Net.isRunning()) {
+            getSharedPreferences("ph", MODE_PRIVATE).edit().putBoolean("net_wanted", false).apply();
+            stopService(new Intent(this, CoreService.class));
+            append("通道启动失败：请检查 IP 格式或日志");
+        }
+        if (btnStart != null) btnStart.setText(Net.isRunning() ? "停止通道" : "启动通道");
         new android.os.Handler(getMainLooper()).postDelayed(() -> updateStatus(), 900);
+    }
+
+    String ipOrEmpty() {
+        return getSharedPreferences("ph", MODE_PRIVATE).getString("ip", "");
     }
 
     String http(String u) {
         try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+            Auth.addAuth(c, this);
             c.setConnectTimeout(1200);
             c.setReadTimeout(2500);
             java.io.BufferedReader br = new java.io.BufferedReader(
@@ -1835,38 +2127,100 @@ public class MainActivity extends Activity {
         }
     }
 
-    String tailIme(int n) {
+    interface ReportSink {
+        void onReport(String s);
+    }
+
+    String nowTime() {
+        return new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                .format(new java.util.Date());
+    }
+
+    String prettyJson(String s) {
+        if (s == null) return "(null)";
+        String t = s.trim();
+        if (t.startsWith("{")) {
+            try {
+                return new org.json.JSONObject(t).toString(2);
+            } catch (Throwable ignore) {
+            }
+        }
+        return t;
+    }
+
+    /** 兼容旧版 epoch 秒/毫秒日志，把时间统一成本地可读格式。 */
+    String friendlyLogLine(String ln) {
         try {
-            java.io.File f = new java.io.File(getExternalFilesDir(null), "ime_dbg.log");
-            if (!f.exists()) return "(ime_dbg.log 还没有内容)";
-            java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(f));
+            int sp = ln.indexOf(' ');
+            if (sp >= 10) {
+                String ts = ln.substring(0, sp);
+                if (ts.matches("\\d{10,13}")) {
+                    long v = Long.parseLong(ts);
+                    if (v < 100000000000L) v *= 1000L;
+                    return new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                            .format(new java.util.Date(v)) + " " + ln.substring(sp + 1);
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return ln;
+    }
+
+    String tailFile(String name, int n) {
+        try {
+            java.io.File dir = getExternalFilesDir(null);
+            if (dir == null) return "(没有可用的外部文件目录)";
+            java.io.File f = new java.io.File(dir, name);
+            if (!f.exists()) return "(" + name + " 还没有内容)";
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
             java.util.ArrayDeque<String> q = new java.util.ArrayDeque<String>();
             String ln;
             while ((ln = br.readLine()) != null) {
-                q.addLast(ln);
+                q.addLast(friendlyLogLine(ln));
                 if (q.size() > n) q.pollFirst();
             }
             br.close();
             StringBuilder sb = new StringBuilder();
-            for (String x : q) sb.append(x).append((char) 10);
+            for (String x : q) sb.append(x).append('\n');
             return sb.toString();
         } catch (Throwable t) {
-            return "(读 ime_dbg 失败: " + t + ")";
+            return "(读 " + name + " 失败: " + t + ")";
         }
     }
 
+    /**
+     * 汇总检查：本机状态 + daemon 各接口 + 各层日志。
+     * 普通“查看运行状态”和开发者模式共用，开发者模式显示在单独的大文本框里，不会被 history 截掉。
+     */
+    void collectDiagnostics(final ReportSink sink) {
+        final String head = "========== 诊断 " + nowTime() + " ==========\n"
+                + "角色=" + role() + " | 通道运行=" + Net.isRunning()
+                + " | WS已连接=" + Net.isConnected() + " | daemon=" + daemonState + "\n"
+                + buildImeInfo() + "\n";
+        bg(() -> {
+            StringBuilder sb = new StringBuilder(head);
+            String ping = http(Net.BASE + "/ping");
+            String diag = http(Net.BASE + "/diag");
+            String say = http(Net.BASE + "/speak/q");
+            String dlog = http(Net.BASE + "/log");
+            sb.append("\n[1] daemon /ping\n").append(prettyJson(ping)).append("\n");
+            sb.append("\n[2] daemon /diag\n").append(prettyJson(diag)).append("\n");
+            sb.append("\n[3] daemon /speak/q\n").append(prettyJson(say)).append("\n");
+            sb.append("\n[4] daemon.log 最近 40 行\n").append(dlog).append("\n");
+            sb.append("\n[5] 输入法 ime.log 最近 25 行\n").append(tailFile("ime.log", 25)).append("\n");
+            sb.append("\n[6] Operit bridge.log 最近 25 行\n").append(tailFile("bridge.log", 25)).append("\n");
+            sb.append("\n[7] 网络 net.log 最近 35 行\n").append(tailFile("net.log", 35)).append("\n");
+            sb.append("\n[8] daemon_launcher.log 最近 15 行\n").append(tailFile("daemon_launcher.log", 15)).append("\n");
+            sb.append("========== 诊断结束 ==========");
+            final String out = sb.toString();
+            runOnUiThread(() -> sink.onReport(out));
+        });
+    }
+
     void showDiag() {
-        append("===== 输入法（人类端上屏）=====");
-        append(tailIme(16));
-        append("===== /diag =====");
-        new Thread(() -> {
-            final String dg = http(Net.BASE + "/diag");
-            final String say = http(Net.BASE + "/speak/q");
-            runOnUiThread(() -> {
-                append(dg);
-                append("===== /speak/q =====\n" + say);
-            });
-        }).start();
+        append("正在收集诊断…");
+        collectDiagnostics(s -> append(s));
     }
 
     @Override
@@ -1874,6 +2228,20 @@ public class MainActivity extends Activity {
         super.onPause();
         saveOperitBind();
         saveSpeak();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (pollHandler != null && pollTask != null) pollHandler.removeCallbacks(pollTask);
+        Net.setListener(null);
+        DaemonLauncher.setCallback(null);
+        try {
+            if (permListener != null) {
+                rikka.shizuku.Shizuku.removeRequestPermissionResultListener(permListener);
+            }
+        } catch (Throwable ignore) {
+        }
+        super.onDestroy();
     }
 
     static class Sidebar extends LinearLayout {
@@ -1995,9 +2363,4 @@ public class MainActivity extends Activity {
         }
     }
 
-    class EcgDrag implements View.OnTouchListener {
-        public boolean onTouch(View v, MotionEvent e) {
-            return false;
-        }
-    }
 }

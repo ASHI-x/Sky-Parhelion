@@ -3,10 +3,12 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <application
+        android:name=".ParhelionApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="Parhelion"
@@ -45,6 +47,11 @@
         <!-- 悬浮条 -->
         <service
             android:name=".FloatService"
+            android:exported="false" />
+
+        <!-- 双机通道与 daemon 看门狗的前台保活服务 -->
+        <service
+            android:name=".CoreService"
             android:exported="false" />
 
         <!-- 无界面输入法：只负责上屏 / 读字，屏幕上不画键盘 -->

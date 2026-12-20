@@ -3,12 +3,12 @@ package com.ashi.sky.parhelion;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -44,6 +44,7 @@ public class FloatService extends Service {
 
     final Handler ui = new Handler(Looper.getMainLooper());
     Runnable ticker;
+    volatile boolean destroyed = false;
 
     @Override
     public void onCreate() {
@@ -64,6 +65,7 @@ public class FloatService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         if (ticker != null) ui.removeCallbacks(ticker);
         try {
             if (panel != null) wm.removeView(panel);
@@ -100,10 +102,6 @@ public class FloatService extends Service {
         title.setTextColor(0xFFEAF2F8);
         title.setPadding(dp(6), 0, dp(6), 0);
         title.setOnTouchListener(new DragTouch());
-        title.setOnLongClickListener(v -> {
-            collapse();
-            return true;
-        });
         panel.addView(title);
 
         btnDot = new TextView(this);
@@ -167,6 +165,7 @@ public class FloatService extends Service {
         float downX, downY;
         int sx, sy;
         boolean drag;
+        long downAt;
 
         public boolean onTouch(View v, MotionEvent e) {
             switch (e.getAction()) {
@@ -176,6 +175,7 @@ public class FloatService extends Service {
                     sx = lp.x;
                     sy = lp.y;
                     drag = false;
+                    downAt = SystemClock.uptimeMillis();
                     return true;
                 case MotionEvent.ACTION_MOVE:
                     if (Math.abs(e.getRawX() - downX) > dp(8) || Math.abs(e.getRawY() - downY) > dp(8)) drag = true;
@@ -186,6 +186,8 @@ public class FloatService extends Service {
                     if (drag) {
                         centerX = lp.x + (panel.getWidth() > 0 ? panel.getWidth() / 2 : 0);
                         lastY = lp.y;
+                    } else if (SystemClock.uptimeMillis() - downAt >= 500) {
+                        collapse();
                     }
                     return true;
             }
@@ -242,8 +244,12 @@ public class FloatService extends Service {
                     case MotionEvent.ACTION_MOVE:
                         if (Math.abs(e.getRawX() - dx) > dp(8) || Math.abs(e.getRawY() - dy) > dp(8)) drag = true;
                         if (!drag) return true;
-                        miniLp.x = Math.max(0, sx + (int) (e.getRawX() - dx));
-                        miniLp.y = Math.max(0, sy + (int) (e.getRawY() - dy));
+                        int size = dp(96);
+                        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                        miniLp.x = Math.max(0, Math.min(Math.max(0, dm.widthPixels - size),
+                                sx + (int) (e.getRawX() - dx)));
+                        miniLp.y = Math.max(0, Math.min(Math.max(0, dm.heightPixels - size),
+                                sy + (int) (e.getRawY() - dy)));
                         try {
                             wm.updateViewLayout(mini, miniLp);
                         } catch (Throwable ignore) {
@@ -301,7 +307,8 @@ public class FloatService extends Service {
             panel.post(() -> {
                 int w = panel.getWidth() > 0 ? panel.getWidth() : dp(120);
                 lp.y = lastY;
-                lp.x = Math.max(0, centerX - w / 2);
+                android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                lp.x = Math.max(0, Math.min(Math.max(0, dm.widthPixels - w), centerX - w / 2));
                 try {
                     wm.updateViewLayout(panel, lp);
                 } catch (Throwable ignore) {
@@ -316,6 +323,7 @@ public class FloatService extends Service {
             String r = get(BASE + "/kb/toggle");
             final boolean on = r != null && r.contains("\"kb\":true");
             ui.post(() -> {
+                if (destroyed) return;
                 if (btnKb != null) btnKb.setTextColor(on ? 0xFF9CC7E8 : 0xFFEAF2F8);
                 toast(on ? "虚拟键盘已挂载" : "虚拟键盘已卸载");
             });
@@ -336,13 +344,19 @@ public class FloatService extends Service {
         bg(() -> {
             String r = get(BASE + "/send");
             String t = jsonStr(r, "t");
+            boolean ok = r != null && r.contains("\"ok\":true");
             if (t == null || t.isEmpty()) {
                 if (r == null) toast("daemon 没响应");
+                else if (!ok) toast("发送失败");
                 else toast("没抓到文字（框是空的 / 输入法没切上）");
                 return;
             }
-            boolean ok = Net.send(t);
-            toast(ok ? ("已发送并转发 · " + t.length() + " 字") : ("已发送 · 通道未开"));
+            if (!ok) {
+                toast("发送失败，游戏里未确认送出");
+                return;
+            }
+            boolean wasSent = Net.send(t);
+            toast(wasSent ? ("已发送并转发 · " + t.length() + " 字") : ("已发送 · 通道未开"));
         });
     }
 
@@ -352,6 +366,7 @@ public class FloatService extends Service {
             final boolean alive = r != null && r.contains("\"ok\":true");
             final boolean kb = r != null && r.contains("\"kb\":true");
             ui.post(() -> {
+                if (destroyed) return;
                 if (btnDot != null) btnDot.setTextColor(alive ? 0xFF7BC47F : 0xFF6B7A88);
                 if (btnKb != null) btnKb.setTextColor(kb ? 0xFF9CC7E8 : 0xFFEAF2F8);
             });
@@ -393,6 +408,7 @@ public class FloatService extends Service {
 
     void toast(final String s) {
         ui.post(() -> {
+            if (destroyed) return;
             try {
                 Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
             } catch (Throwable ignore) {
@@ -404,6 +420,7 @@ public class FloatService extends Service {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(u).openConnection();
+            Auth.addAuth(c, this);
             c.setConnectTimeout(1200);
             c.setReadTimeout(9000);
             if (c.getResponseCode() != 200) return null;
